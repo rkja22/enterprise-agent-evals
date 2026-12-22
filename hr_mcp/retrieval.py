@@ -1,16 +1,18 @@
 """Online retrieval: permission filter -> BM25 + dense -> RRF -> top k.
 
-Step 2 (now): write is_visible(). Run its tests with:
-
-    uv run pytest tests/test_visibility.py
-
-Steps 3-5 (later): BM25 search, dense search, RRF fusion in a PolicyRetriever class.
+Step 2 (done): is_visible()                    uv run pytest tests/test_visibility.py
+Step 3 (now):  BM25-only search, TODOs A-D     uv run pytest tests/test_bm25.py -k <name>
+Steps 4-5 (later): dense search + RRF fusion, added to PolicyRetriever.
 """
 
 from __future__ import annotations
 
+import re
+
+from rank_bm25 import BM25Okapi
+
 from hr_mcp.config import GRADES
-from hr_mcp.models import Caller, Chunk
+from hr_mcp.models import Caller, Chunk, SearchResult
 
 
 def is_visible(
@@ -54,3 +56,89 @@ def is_visible(
     grade_ok = g(chunk.min_grade) <= g(caller.grade) <= g(chunk.max_grade)
     history_ok = chunk.superseded_by is None or include_history
     return country_ok and grade_ok and history_ok
+
+
+# =========================================================================== Step 3: BM25
+
+
+# --------------------------------------------------------------------------- TODO A
+def tokenize(text: str) -> list[str]:
+    """Lowercase, then keep runs of letters/digits.
+
+    "How many Paternity-leave days in 2027?" -> ["how", "many", "paternity", "leave", "days",
+                                                  "in", "2027"]
+    Hint: one line, re.findall(r"[a-z0-9]+", ...). Use the SAME function for chunks and queries,
+    or they won't match.
+    """
+    text = text.lower()
+    return re.findall(r"[a-z0-9]+", text)
+
+
+class PolicyRetriever:
+    """Searches chunks on behalf of a caller. Build once at server start, then call search().
+
+    Rows: self.chunks[i] is chunk i. Every ranking below is a list of ROW INDEXES (ints),
+    best first, so BM25 and (later) dense rankings can be merged by index.
+    """
+
+    def __init__(self, chunks: list[Chunk]):
+        self.chunks = chunks
+        # BM25 needs each chunk as a list of tokens. Index the contextual header too.
+        self.bm25 = BM25Okapi([tokenize(c.index_text) for c in chunks])
+
+    # ----------------------------------------------------------------------- TODO B
+    def visible_rows(
+        self, caller: Caller, *, country: str | None = None, include_history: bool = False
+    ) -> list[int]:
+        """Row indexes of the chunks this caller may see, in row order.
+
+        Hint: a list comprehension over enumerate(self.chunks) using is_visible().
+        """
+        return [
+            i
+            for i, c in enumerate(self.chunks)
+            if is_visible(c, caller, country=country, include_history=include_history)
+        ]
+
+    # ----------------------------------------------------------------------- TODO C
+    def bm25_ranking(self, query: str, rows: list[int], n: int = 20) -> list[tuple[int, float]]:
+        """Rank ONLY `rows` by BM25. Return up to n (row, score) pairs, best first.
+
+        - scores = self.bm25.get_scores(tokenize(query))   -> one score per chunk (all rows)
+        - Keep only rows in `rows` (the visible ones) AND with score > 0
+          (score 0 means no query word appears in the chunk: not a match).
+        - Sort by score descending. For ties, the lower row index comes first, so results are
+          deterministic: sort key (-score, row).
+        - Return the first n.
+        """
+        scores = self.bm25.get_scores(tokenize(query))
+        ranked = []
+        for row in rows:
+            score = float(scores[row])
+            if score > 0:
+                ranked.append((row, score))
+        ranked.sort(key=lambda x: (-x[1], x[0]))
+        return ranked[:n]
+
+    # ----------------------------------------------------------------------- TODO D
+    def search(
+        self,
+        query: str,
+        caller: Caller,
+        *,
+        country: str | None = None,
+        include_history: bool = False,
+        k: int = 5,
+    ) -> list[SearchResult]:
+        """BM25-only for now (step 5 swaps in RRF fusion here).
+
+        1. rows = self.visible_rows(...)        <- filter FIRST (the security point)
+        2. ranked = self.bm25_ranking(query, rows)
+        3. Return the top k as SearchResult(chunk=..., score=bm25_score, bm25_rank=1-based rank).
+        """
+        rows = self.visible_rows(caller, country=country, include_history=include_history)
+        ranked = self.bm25_ranking(query, rows, n=max(20, k))
+        return [
+            SearchResult(chunk=self.chunks[row], score=score, bm25_rank=rank)
+            for rank, (row, score) in enumerate(ranked[:k], start=1)
+        ]
