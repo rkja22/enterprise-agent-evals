@@ -2,8 +2,8 @@
 
 Step 2 (done): is_visible()                    uv run pytest tests/test_visibility.py
 Step 3 (done): BM25-only search                uv run pytest tests/test_bm25.py
-Step 4 (now):  dense cosine search (TODO E)    uv run pytest tests/test_dense.py
-Step 5 (next): RRF fusion in PolicyRetriever.search()
+Step 4 (done): dense cosine search             uv run pytest tests/test_dense.py
+Step 5 (now):  RRF fusion (TODOs F & G)        uv run pytest tests/test_hybrid.py
 """
 
 from __future__ import annotations
@@ -80,6 +80,41 @@ def tokenize(text: str) -> list[str]:
     """
     text = text.lower()
     return re.findall(r"[a-z0-9]+", text)
+
+
+# =========================================================================== Step 5: RRF Fusion
+
+
+# --------------------------------------------------------------------------- TODO F
+def rrf_fuse(
+    bm25_rows: list[int],
+    dense_rows: list[int],
+    *,
+    rrf_k: int = 60,
+) -> list[tuple[int, float]]:
+    """Merge two ranked lists of row indexes using Reciprocal Rank Fusion.
+
+    Formula: for each row `r`,
+        score(r) = sum over lists containing r of  1.0 / (rrf_k + 1_based_rank)
+
+    Example (rrf_k=60):
+        bm25_rows  = [4, 2, 7]    -> row 4 gets 1/61, row 2 gets 1/62, row 7 gets 1/63
+        dense_rows = [2, 9, 4]    -> row 2 gets +1/61, row 9 gets 1/62, row 4 gets +1/63
+        totals: row 2 (1/62 + 1/61) == row 4 (1/61 + 1/63? wait: 1/62+1/61 > 1/61+1/63!)
+        So row 2 wins because it was high in BOTH lists.
+
+    Hints:
+      - Start with `scores: dict[int, float] = {}`.
+      - Loop over `bm25_rows` with `enumerate(..., start=1)`, adding `1.0 / (rrf_k + rank)`.
+      - Do the same for `dense_rows`.
+      - Return `sorted(scores.items(), key=lambda x: (-x[1], x[0]))` (score desc, tie-break by row).
+    """
+    scores = {}
+    for rank, row in enumerate(bm25_rows, start=1):
+        scores[row] = scores.get(row, 0) + 1.0 / (rrf_k + rank)
+    for rank, row in enumerate(dense_rows, start=1):
+        scores[row] = scores.get(row, 0) + 1.0 / (rrf_k + rank)
+    return sorted(scores.items(), key=lambda x: (-x[1], x[0]))
 
 
 class PolicyRetriever:
@@ -181,7 +216,7 @@ class PolicyRetriever:
         order = np.argsort(-scores, kind="stable")[:n]
         return [(int(visible[i]), float(scores[i])) for i in order]
 
-    # ----------------------------------------------------------------------- TODO D
+    # ----------------------------------------------------------------------- TODO G
     def search(
         self,
         query: str,
@@ -190,16 +225,60 @@ class PolicyRetriever:
         country: str | None = None,
         include_history: bool = False,
         k: int = 5,
+        mode: str = "hybrid",
     ) -> list[SearchResult]:
-        """BM25-only for now (step 5 swaps in RRF fusion here).
+        """Hybrid permission-aware search: filter -> BM25 + dense -> RRF -> top k.
 
-        1. rows = self.visible_rows(...)        <- filter FIRST (the security point)
-        2. ranked = self.bm25_ranking(query, rows)
-        3. Return the top k as SearchResult(chunk=..., score=bm25_score, bm25_rank=1-based rank).
+        Upgrade this method from BM25-only to hybrid RRF:
+          1. Validate `mode` is in {"hybrid", "bm25", "dense"} (raise ValueError otherwise).
+          2. `rows = self.visible_rows(caller, country=country, include_history=include_history)`
+          3. `pool = max(20, k)`   (take at least top 20 from each retriever before fusing)
+          4. `bm25_rows`: if mode in ("hybrid", "bm25"),
+                 `[r for r, _ in self.bm25_ranking(query, rows, n=pool)]` else `[]`
+          5. `dense_rows`: if mode == "dense" or (mode == "hybrid" and self.embeddings is not None
+                 and self.encode_query is not None):
+                 `[r for r, _ in self.dense_ranking(query, rows, n=pool)]` else `[]`
+             (This keeps BM25-only tests working when no embeddings are loaded!)
+          6. `fused = rrf_fuse(bm25_rows, dense_rows)`
+          7. Build lookup dicts for 1-based ranks:
+                 `bm25_rank = {row: i for i, row in enumerate(bm25_rows, start=1)}`
+                 `dense_rank = {row: i for i, row in enumerate(dense_rows, start=1)}`
+          8. Return top `k` as:
+                 SearchResult(
+                     chunk=self.chunks[row],
+                     score=score,
+                     bm25_rank=bm25_rank.get(row),
+                     dense_rank=dense_rank.get(row),
+                 )
         """
+        if mode not in {"hybrid", "bm25", "dense"}:
+            raise ValueError(f"Invalid mode: {mode}")
+
         rows = self.visible_rows(caller, country=country, include_history=include_history)
-        ranked = self.bm25_ranking(query, rows, n=max(20, k))
+        pool = max(20, k)
+
+        bm25_rows = (
+            [r for r, _ in self.bm25_ranking(query, rows, n=pool)]
+            if mode in ("hybrid", "bm25")
+            else []
+        )
+        has_dense = self.embeddings is not None and self.encode_query is not None
+        dense_rows = (
+            [r for r, _ in self.dense_ranking(query, rows, n=pool)]
+            if mode == "dense" or (mode == "hybrid" and has_dense)
+            else []
+        )
+
+        fused = rrf_fuse(bm25_rows, dense_rows)
+        bm25_rank = {row: i for i, row in enumerate(bm25_rows, start=1)}
+        dense_rank = {row: i for i, row in enumerate(dense_rows, start=1)}
+
         return [
-            SearchResult(chunk=self.chunks[row], score=score, bm25_rank=rank)
-            for rank, (row, score) in enumerate(ranked[:k], start=1)
+            SearchResult(
+                chunk=self.chunks[row],
+                score=score,
+                bm25_rank=bm25_rank.get(row),
+                dense_rank=dense_rank.get(row),
+            )
+            for row, score in fused[:k]
         ]
