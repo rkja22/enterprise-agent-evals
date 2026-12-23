@@ -1,21 +1,23 @@
-"""Offline indexing: chunk policy docs by `##` heading (and later: embed + save).
+"""Offline indexing: chunk policy docs by `##` heading, embed with bge-small, and save to disk.
 
-Work through the TODOs in order. After each one, run its tests:
-
-    uv run pytest tests/test_chunking.py -k frontmatter     # TODO 1
-    uv run pytest tests/test_chunking.py -k slug            # TODO 2
-    uv run pytest tests/test_chunking.py -k sections        # TODO 3
-    uv run pytest tests/test_chunking.py -k long            # TODO 4
-    uv run pytest tests/test_chunking.py -k chunk_document  # TODO 5
+Chunking (done):   uv run pytest tests/test_chunking.py
+Indexing (now):    uv run pytest tests/test_dense.py -k index
+Build real index:  uv run python -m hr_mcp.index
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
+from collections.abc import Callable
+from dataclasses import asdict
 from pathlib import Path
 
+import numpy as np
 import yaml
 
+from hr_mcp.config import EMBEDDING_MODEL, INDEX_DIR, POLICIES_DIR
 from hr_mcp.models import Chunk
 
 MAX_WORDS = 350  # bge-small reads ~512 tokens; longer sections get split
@@ -148,10 +150,94 @@ def load_corpus(policies_dir: Path) -> list[Chunk]:
     return [c for p in sorted(policies_dir.glob("*.md")) for c in chunk_document(p)]
 
 
-if __name__ == "__main__":
-    from hr_mcp.config import POLICIES_DIR
+# =========================================================================== Step 4: Embeddings
 
-    chunks = load_corpus(POLICIES_DIR)
-    print(f"{len(chunks)} chunks")
-    for c in chunks[:5]:
-        print(c.chunk_id, c.countries, c.min_grade, c.max_grade)
+
+def corpus_hash(policies_dir: Path) -> str:
+    """Short SHA-256 fingerprint of all policy files, so we can detect a stale index."""
+    h = hashlib.sha256()
+    for p in sorted(policies_dir.glob("*.md")):
+        h.update(p.name.encode())
+        h.update(b"\0")
+        h.update(p.read_bytes())
+    return h.hexdigest()[:16]
+
+
+def default_encode(texts: list[str], model_name: str = EMBEDDING_MODEL) -> np.ndarray:
+    """Embed texts with sentence-transformers, normalized to length 1 (cosine = dot product)."""
+    from sentence_transformers import SentenceTransformer
+
+    model = SentenceTransformer(model_name)
+    return model.encode(texts, normalize_embeddings=True, show_progress_bar=True)
+
+
+# --------------------------------------------------------------------------- TODO 6
+def build_index(
+    policies_dir: Path = POLICIES_DIR,
+    out_dir: Path = INDEX_DIR,
+    *,
+    model_name: str = EMBEDDING_MODEL,
+    encode: Callable[[list[str]], np.ndarray] | None = None,
+) -> dict:
+    """Chunk all policies, embed them (NO query prefix!), and save to `out_dir`.
+
+    Files to write inside `out_dir` (create via out_dir.mkdir(parents=True, exist_ok=True)):
+      1. chunks.jsonl    one json.dumps(asdict(c)) line per chunk, in the exact order of `chunks`
+      2. embeddings.npy  float32 array of shape (len(chunks), dim) via np.save(...)
+      3. manifest.json   {"model": model_name, "n_chunks": len(chunks),
+                          "dim": int(embeddings.shape[1]), "corpus_hash": corpus_hash(policies_dir)}
+
+    Hints:
+      - Embed `[c.index_text for c in chunks]` (contextual header + text, NEVER BGE_QUERY_PREFIX).
+      - Use `encode(texts)` if provided (tests pass a fast fake encoder);
+        otherwise call `default_encode(texts, model_name)`.
+      - Cast embeddings with `np.asarray(..., dtype=np.float32)` before saving.
+      - Return the manifest dict.
+    """
+    out_dir.mkdir(parents=True, exist_ok=True)
+    
+    chunks = load_corpus(policies_dir)
+    texts = [c.index_text for c in chunks]
+    raw = encode(texts) if encode is not None else default_encode(texts, model_name)
+    embeddings = np.asanyarray(raw, dtype=np.float32)
+    np.save(out_dir / "embeddings.npy", embeddings)
+    manifest = {
+        "model": model_name,
+        "n_chunks": len(chunks),
+        "dim": int(embeddings.shape[1]),
+        "corpus_hash": corpus_hash(policies_dir),
+    }
+    with open(out_dir / "manifest.json", "w") as f:
+        json.dump(manifest, f)
+    with open(out_dir / "chunks.jsonl", "w") as f:
+        for c in chunks:
+            f.write(json.dumps(asdict(c)) + "\n")
+    return manifest
+
+
+# --------------------------------------------------------------------------- TODO 7
+def load_index(index_dir: Path = INDEX_DIR) -> tuple[list[Chunk], np.ndarray]:
+    """Load chunks.jsonl and embeddings.npy back from `index_dir`.
+
+    Hints:
+      - Read chunks.jsonl line by line with json.loads(line).
+      - JSON turns tuples into lists, so convert `row["countries"] = tuple(row["countries"])`
+        before calling `Chunk(**row)` (otherwise Chunk won't be hashable!).
+      - Load embeddings with `np.load(index_dir / "embeddings.npy")`.
+      - Raise ValueError if `len(chunks) != len(embeddings)`.
+    """
+    chunks = []
+    with open(index_dir / "chunks.jsonl") as f:
+        for line in f:
+            row = json.loads(line)
+            row["countries"] = tuple(row["countries"])
+            chunks.append(Chunk(**row))
+    embeddings = np.load(index_dir / "embeddings.npy")
+    if len(chunks) != len(embeddings):
+        raise ValueError("Number of chunks and embeddings does not match")
+    return chunks, embeddings
+
+
+if __name__ == "__main__":
+    manifest = build_index()
+    print(f"Built index in {INDEX_DIR}: {manifest}")

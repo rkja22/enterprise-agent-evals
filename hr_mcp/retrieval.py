@@ -1,18 +1,26 @@
 """Online retrieval: permission filter -> BM25 + dense -> RRF -> top k.
 
 Step 2 (done): is_visible()                    uv run pytest tests/test_visibility.py
-Step 3 (now):  BM25-only search, TODOs A-D     uv run pytest tests/test_bm25.py -k <name>
-Steps 4-5 (later): dense search + RRF fusion, added to PolicyRetriever.
+Step 3 (done): BM25-only search                uv run pytest tests/test_bm25.py
+Step 4 (now):  dense cosine search (TODO E)    uv run pytest tests/test_dense.py
+Step 5 (next): RRF fusion in PolicyRetriever.search()
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
+from pathlib import Path
 
+import numpy as np
 from rank_bm25 import BM25Okapi
 
-from hr_mcp.config import GRADES
+from hr_mcp.config import EMBEDDING_MODEL, GRADES, INDEX_DIR
+from hr_mcp.index import load_index
 from hr_mcp.models import Caller, Chunk, SearchResult
+
+# bge-small was trained asymmetrically: add this prefix to QUERIES only, never to chunks.
+BGE_QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 
 def is_visible(
@@ -81,10 +89,35 @@ class PolicyRetriever:
     best first, so BM25 and (later) dense rankings can be merged by index.
     """
 
-    def __init__(self, chunks: list[Chunk]):
+    def __init__(
+        self,
+        chunks: list[Chunk],
+        embeddings: np.ndarray | None = None,
+        encode_query: Callable[[str], np.ndarray] | None = None,
+    ):
         self.chunks = chunks
+        self.embeddings = embeddings
+        self.encode_query = encode_query
         # BM25 needs each chunk as a list of tokens. Index the contextual header too.
         self.bm25 = BM25Okapi([tokenize(c.index_text) for c in chunks])
+
+    @classmethod
+    def from_index(
+        cls,
+        index_dir: Path = INDEX_DIR,
+        *,
+        model_name: str = EMBEDDING_MODEL,
+    ) -> PolicyRetriever:
+        """Load the saved index and the embedding model ONCE at server startup."""
+        from sentence_transformers import SentenceTransformer
+
+        chunks, embeddings = load_index(index_dir)
+        model = SentenceTransformer(model_name)
+        return cls(
+            chunks,
+            embeddings=embeddings,
+            encode_query=lambda text: model.encode(text, normalize_embeddings=True),
+        )
 
     # ----------------------------------------------------------------------- TODO B
     def visible_rows(
@@ -119,6 +152,34 @@ class PolicyRetriever:
                 ranked.append((row, score))
         ranked.sort(key=lambda x: (-x[1], x[0]))
         return ranked[:n]
+
+    # ----------------------------------------------------------------------- TODO E
+    def dense_ranking(self, query: str, rows: list[int], n: int = 20) -> list[tuple[int, float]]:
+        """Rank ONLY `rows` by cosine similarity. Return up to n (row, score) pairs, best first.
+
+        Steps:
+          1. If self.embeddings is None or self.encode_query is None, raise RuntimeError.
+          2. If not query.strip() or not rows, return [].
+          3. Embed the query WITH BGE_QUERY_PREFIX:
+                 q = np.asarray(self.encode_query(BGE_QUERY_PREFIX + query), dtype=np.float32)
+          4. Score ONLY the visible rows (remember: vectors are already length 1, so cosine = @):
+                 visible = np.array(rows, dtype=int)
+                 scores = self.embeddings[visible] @ q
+          5. Sort descending:
+                 order = np.argsort(-scores, kind="stable")[:n]
+          6. Map positions back to ORIGINAL chunk row indexes via `visible[i]`:
+                 return [(int(visible[i]), float(scores[i])) for i in order]
+        """
+        if self.encode_query is None or self.embeddings is None:
+            raise RuntimeError("Embeddings not loaded: call from_index() first")
+        if not query.strip() or not rows:
+            return []
+        
+        q = np.asarray(self.encode_query(BGE_QUERY_PREFIX + query), dtype=np.float32)
+        visible = np.array(rows, dtype=int)
+        scores = self.embeddings[visible] @ q
+        order = np.argsort(-scores, kind="stable")[:n]
+        return [(int(visible[i]), float(scores[i])) for i in order]
 
     # ----------------------------------------------------------------------- TODO D
     def search(
