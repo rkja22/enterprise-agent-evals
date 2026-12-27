@@ -147,11 +147,13 @@ class PolicyRetriever:
         from sentence_transformers import SentenceTransformer
 
         chunks, embeddings = load_index(index_dir)
-        model = SentenceTransformer(model_name)
+        model = SentenceTransformer(model_name, device="cpu")
         return cls(
             chunks,
             embeddings=embeddings,
-            encode_query=lambda text: model.encode(text, normalize_embeddings=True),
+            encode_query=lambda text: model.encode(
+                text, normalize_embeddings=True, show_progress_bar=False
+            ),
         )
 
     # ----------------------------------------------------------------------- TODO B
